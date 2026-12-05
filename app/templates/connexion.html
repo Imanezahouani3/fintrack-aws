@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FinTrack - Connexion</title>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 400px; margin: 80px auto; padding: 0 20px; color: #222; }
+        h1 { margin-bottom: 4px; }
+        .sous-titre { color: #666; margin-top: 0; }
+        form { display: flex; flex-direction: column; gap: 12px; margin-top: 24px; }
+        input, button { padding: 10px; font-size: 14px; }
+        button { background: #1a73e8; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        .erreur { color: #c5221f; }
+        .note { color: #666; font-size: 13px; margin-top: 24px; }
+    </style>
+</head>
+<body>
+    <h1>FinTrack</h1>
+    <p class="sous-titre">Gestionnaire de dépenses intelligent</p>
+
+    {% if erreur %}<p class="erreur">{{ erreur }}</p>{% endif %}
+
+    <form action="/connexion" method="post">
+        <input name="email" type="email" placeholder="Votre e-mail" required>
+        <button type="submit">Se connecter</button>
+    </form>
+
+    <p class="note">Démo : connexion par e-mail sans mot de passe. Une vraie application utiliserait Amazon Cognito.</p>
+</body>
+</html>

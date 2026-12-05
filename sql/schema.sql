@@ -1,6 +1,7 @@
 -- FinTrack : schéma de la base de données (PostgreSQL)
 -- À exécuter dans la base "fintrack" :
 --   psql "host=... dbname=fintrack user=postgres sslmode=require" -f sql/schema.sql
+-- Le script peut être relancé sans risque (IF NOT EXISTS, ON CONFLICT).
 
 -- Les catégories de dépenses
 CREATE TABLE IF NOT EXISTS categories (
@@ -23,5 +24,11 @@ CREATE TABLE IF NOT EXISTS depenses (
     cree_le       TIMESTAMP     NOT NULL DEFAULT NOW()
 );
 
--- Accélère l'affichage des dépenses triées par date
-CREATE INDEX IF NOT EXISTS idx_depenses_date ON depenses (date_depense DESC);
+-- Phase 3b : chaque dépense appartient à un utilisateur (son e-mail).
+-- Les dépenses déjà existantes sont attribuées à l'utilisateur de démonstration.
+ALTER TABLE depenses
+    ADD COLUMN IF NOT EXISTS utilisateur VARCHAR(100) NOT NULL DEFAULT 'demo@fintrack.local';
+
+-- Accélère l'affichage des dépenses d'un utilisateur, triées par date
+DROP INDEX IF EXISTS idx_depenses_date;
+CREATE INDEX IF NOT EXISTS idx_depenses_utilisateur_date ON depenses (utilisateur, date_depense DESC);

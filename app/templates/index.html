@@ -16,9 +16,12 @@
         th { background: #f5f5f5; }
         .montant { text-align: right; }
         .total { font-weight: bold; }
+        .compte { float: right; color: #666; font-size: 14px; margin-top: 12px; }
+        .compte a { color: #1a73e8; }
     </style>
 </head>
 <body>
+    <p class="compte">Connectée : {{ utilisateur }} · <a href="/deconnexion">Se déconnecter</a></p>
     <h1>FinTrack</h1>
     <p class="sous-titre">Gestionnaire de dépenses intelligent</p>
 
