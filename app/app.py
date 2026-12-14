@@ -1,27 +1,68 @@
 import os
 import secrets
 import time
+import uuid
 from datetime import date, datetime, timezone
 from functools import wraps
 from pathlib import Path
 
 import boto3
 import psycopg
+from botocore.config import Config
 from dotenv import load_dotenv
 from flask import Flask, g, make_response, redirect, render_template, request, url_for
 from psycopg.rows import dict_row
 
-# Charge les variables du fichier .env (à la racine du projet), qui n'est jamais publié sur GitHub.
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # photo de ticket : 5 Mo maximum
 
-# --- Sessions dans DynamoDB ---------------------------------------------------
-# boto3 utilise automatiquement le rôle IAM du serveur (aucune clé dans le code).
-DUREE_SESSION = 3600  # 1 heure, en secondes
-table_sessions = boto3.resource(
-    "dynamodb", region_name=os.environ.get("AWS_REGION", "eu-north-1")
-).Table(os.environ.get("DYNAMODB_TABLE", "fintrack-sessions"))
+REGION = os.environ.get("AWS_REGION", "eu-north-1")
+
+
+DUREE_SESSION = 3600  
+table_sessions = boto3.resource("dynamodb", region_name=REGION).Table(
+    os.environ.get("DYNAMODB_TABLE", "fintrack-sessions")
+)
+
+
+BUCKET_TICKETS = os.environ.get("S3_BUCKET", "fintrack-tickets-imane-2026")
+DUREE_LIEN_TICKET = 300  
+TYPES_AUTORISES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "pdf": "application/pdf"}
+
+client_s3 = boto3.client(
+    "s3",
+    region_name=REGION,
+    endpoint_url=f"https://s3.{REGION}.amazonaws.com",
+    config=Config(signature_version="s3v4"),
+)
+
+
+def enregistrer_ticket(fichier):
+    """Envoie la photo dans S3 (dossier tickets/) et renvoie son chemin (sa « clé »), ou None."""
+    if not fichier or not fichier.filename:
+        return None
+    extension = fichier.filename.rsplit(".", 1)[-1].lower()
+    if extension not in TYPES_AUTORISES:
+        return None
+    
+    cle = f"tickets/{uuid.uuid4()}.{extension}"
+    client_s3.upload_fileobj(
+        fichier, BUCKET_TICKETS, cle,
+        ExtraArgs={"ContentType": TYPES_AUTORISES[extension]},
+    )
+    return cle
+
+
+def lien_ticket(cle):
+    """Crée un lien temporaire (URL pré-signée) pour afficher une photo du bucket privé."""
+    return client_s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": BUCKET_TICKETS, "Key": cle},
+        ExpiresIn=DUREE_LIEN_TICKET,
+    )
 
 
 def creer_session(utilisateur):
@@ -44,7 +85,7 @@ def utilisateur_connecte():
     if not session_id:
         return None
     item = table_sessions.get_item(Key={"session_id": session_id}).get("Item")
-    # Le TTL ne supprime pas les sessions à la seconde près : on vérifie l'expiration nous-mêmes.
+    
     if not item or int(item["expire_le"]) < time.time():
         return None
     return item["utilisateur"]
@@ -63,9 +104,7 @@ def connexion_requise(vue):
     return verifier
 
 
-# --- Catégorisation -----------------------------------------------------------
-# Catégorisation provisoire par mots-clés.
-# Elle sera remplacée par l'IA (recherche par le sens avec pgvector) à la phase 6.
+
 MOTS_CLES = {
     "Courses": ["marjane", "carrefour", "bim", "acima", "supermarché"],
     "Transport": ["taxi", "tram", "train", "oncf", "carburant", "essence"],
@@ -85,7 +124,7 @@ def categoriser(libelle):
     return "Autre"
 
 
-# --- Base de données RDS ------------------------------------------------------
+
 def connexion_bdd():
     """Ouvre une connexion à RDS PostgreSQL avec les paramètres du fichier .env."""
     return psycopg.connect(
@@ -100,7 +139,7 @@ def connexion_bdd():
     )
 
 
-# --- Pages --------------------------------------------------------------------
+
 @app.route("/connexion", methods=["GET", "POST"])
 def connexion():
     if request.method == "POST":
@@ -108,8 +147,7 @@ def connexion():
         if "@" not in email:
             return render_template("connexion.html", erreur="Adresse e-mail invalide.")
         reponse = make_response(redirect(url_for("index")))
-        # httponly : le cookie est invisible pour le JavaScript de la page (protection contre le vol).
-        # samesite=Lax : le cookie n'est pas envoyé par les formulaires d'autres sites.
+       
         reponse.set_cookie(
             "session_id", creer_session(email),
             max_age=DUREE_SESSION, httponly=True, samesite="Lax",
@@ -134,7 +172,7 @@ def index():
     with connexion_bdd() as conn:
         depenses = conn.execute(
             """
-            SELECT d.date_depense AS date, d.libelle, c.nom AS categorie, d.montant
+            SELECT d.date_depense AS date, d.libelle, c.nom AS categorie, d.montant, d.photo_s3
             FROM depenses AS d
             JOIN categories AS c ON c.id = d.categorie_id
             WHERE d.utilisateur = %s
@@ -155,6 +193,10 @@ def index():
             (g.utilisateur,),
         ).fetchall()
 
+    
+    for d in depenses:
+        d["lien_ticket"] = lien_ticket(d["photo_s3"]) if d["photo_s3"] else None
+
     totaux = {l["categorie"]: l["total"] for l in lignes}
     return render_template(
         "index.html",
@@ -171,26 +213,31 @@ def ajouter():
     libelle = request.form["libelle"].strip()
     montant = request.form["montant"]
     date_depense = request.form.get("date") or date.today().isoformat()
+    photo_s3 = enregistrer_ticket(request.files.get("ticket"))  # 1) la photo va dans S3
 
-    # %s : les valeurs sont envoyées séparément de la requête (protection contre l'injection SQL).
+  
     with connexion_bdd() as conn:
         conn.execute(
             """
-            INSERT INTO depenses (libelle, montant, date_depense, categorie_id, utilisateur)
-            VALUES (%s, %s, %s, (SELECT id FROM categories WHERE nom = %s), %s)
+            INSERT INTO depenses (libelle, montant, date_depense, categorie_id, utilisateur, photo_s3)
+            VALUES (%s, %s, %s, (SELECT id FROM categories WHERE nom = %s), %s, %s)
             """,
-            (libelle, montant, date_depense, categoriser(libelle), g.utilisateur),
+            (libelle, montant, date_depense, categoriser(libelle), g.utilisateur, photo_s3),
         )
-    # La sortie du bloc "with" valide la transaction (COMMIT).
+   
     return redirect(url_for("index"))
+
+
+@app.errorhandler(413)
+def fichier_trop_gros(erreur):
+    return "Photo trop volumineuse : 5 Mo maximum. <a href='/'>Retour</a>", 413
 
 
 @app.route("/health")
 def health():
-    # Utilisée par l'ALB (phase 5) pour vérifier que le serveur répond.
     return {"status": "ok"}
 
 
 if __name__ == "__main__":
-    # 0.0.0.0 : accepte les connexions venant d'autres machines (nécessaire sur EC2).
+    
     app.run(host="0.0.0.0", port=5000, debug=True)
