@@ -1,5 +1,6 @@
 import os
 import secrets
+import socket
 import time
 import uuid
 from datetime import date, datetime, timezone
@@ -13,7 +14,7 @@ from dotenv import load_dotenv
 from flask import Flask, g, make_response, redirect, render_template, request, url_for
 from psycopg.rows import dict_row
 
-
+# Charge les variables du fichier .env (à la racine du projet), qui n'est jamais publié sur GitHub.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 app = Flask(__name__)
@@ -21,17 +22,21 @@ app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # photo de ticket : 5 Mo max
 
 REGION = os.environ.get("AWS_REGION", "eu-north-1")
 
+# Nom du serveur qui répond (utile pour voir le load balancer répartir les requêtes).
+SERVEUR = socket.gethostname()
 
-DUREE_SESSION = 3600  
+# --- Sessions dans DynamoDB ---------------------------------------------------
+# boto3 utilise automatiquement le rôle IAM du serveur (aucune clé dans le code).
+DUREE_SESSION = 3600  # 1 heure, en secondes
 table_sessions = boto3.resource("dynamodb", region_name=REGION).Table(
     os.environ.get("DYNAMODB_TABLE", "fintrack-sessions")
 )
 
-
+# --- Photos des tickets dans S3 -----------------------------------------------
 BUCKET_TICKETS = os.environ.get("S3_BUCKET", "fintrack-tickets-imane-2026")
-DUREE_LIEN_TICKET = 300  
+DUREE_LIEN_TICKET = 300  # les liens vers les photos expirent après 5 minutes
 TYPES_AUTORISES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "pdf": "application/pdf"}
-
+# Point d'accès régional + signature v4 : nécessaires pour des liens pré-signés valides hors us-east-1.
 client_s3 = boto3.client(
     "s3",
     region_name=REGION,
@@ -47,7 +52,7 @@ def enregistrer_ticket(fichier):
     extension = fichier.filename.rsplit(".", 1)[-1].lower()
     if extension not in TYPES_AUTORISES:
         return None
-    
+    # Nom aléatoire : on ne met ni l'e-mail ni le nom d'origine dans S3 (données personnelles).
     cle = f"tickets/{uuid.uuid4()}.{extension}"
     client_s3.upload_fileobj(
         fichier, BUCKET_TICKETS, cle,
@@ -85,7 +90,7 @@ def utilisateur_connecte():
     if not session_id:
         return None
     item = table_sessions.get_item(Key={"session_id": session_id}).get("Item")
-    
+    # Le TTL ne supprime pas les sessions à la seconde près : on vérifie l'expiration nous-mêmes.
     if not item or int(item["expire_le"]) < time.time():
         return None
     return item["utilisateur"]
@@ -104,7 +109,9 @@ def connexion_requise(vue):
     return verifier
 
 
-
+# --- Catégorisation -----------------------------------------------------------
+# Catégorisation provisoire par mots-clés.
+# Elle sera remplacée par l'IA (recherche par le sens avec pgvector) à la phase 6.
 MOTS_CLES = {
     "Courses": ["marjane", "carrefour", "bim", "acima", "supermarché"],
     "Transport": ["taxi", "tram", "train", "oncf", "carburant", "essence"],
@@ -124,7 +131,7 @@ def categoriser(libelle):
     return "Autre"
 
 
-
+# --- Base de données RDS ------------------------------------------------------
 def connexion_bdd():
     """Ouvre une connexion à RDS PostgreSQL avec les paramètres du fichier .env."""
     return psycopg.connect(
@@ -139,7 +146,7 @@ def connexion_bdd():
     )
 
 
-
+# --- Pages --------------------------------------------------------------------
 @app.route("/connexion", methods=["GET", "POST"])
 def connexion():
     if request.method == "POST":
@@ -147,7 +154,8 @@ def connexion():
         if "@" not in email:
             return render_template("connexion.html", erreur="Adresse e-mail invalide.")
         reponse = make_response(redirect(url_for("index")))
-       
+        # httponly : le cookie est invisible pour le JavaScript de la page (protection contre le vol).
+        # samesite=Lax : le cookie n'est pas envoyé par les formulaires d'autres sites.
         reponse.set_cookie(
             "session_id", creer_session(email),
             max_age=DUREE_SESSION, httponly=True, samesite="Lax",
@@ -193,7 +201,7 @@ def index():
             (g.utilisateur,),
         ).fetchall()
 
-    
+    # Un lien temporaire pour chaque dépense qui a une photo de ticket.
     for d in depenses:
         d["lien_ticket"] = lien_ticket(d["photo_s3"]) if d["photo_s3"] else None
 
@@ -204,6 +212,7 @@ def index():
         depenses=depenses,
         totaux=totaux,
         total=sum(totaux.values()),
+        serveur=SERVEUR,
     )
 
 
@@ -215,7 +224,8 @@ def ajouter():
     date_depense = request.form.get("date") or date.today().isoformat()
     photo_s3 = enregistrer_ticket(request.files.get("ticket"))  # 1) la photo va dans S3
 
-  
+    # 2) la dépense et le chemin de la photo vont dans RDS.
+    # %s : les valeurs sont envoyées séparément de la requête (protection contre l'injection SQL).
     with connexion_bdd() as conn:
         conn.execute(
             """
@@ -224,7 +234,7 @@ def ajouter():
             """,
             (libelle, montant, date_depense, categoriser(libelle), g.utilisateur, photo_s3),
         )
-   
+    # La sortie du bloc "with" valide la transaction (COMMIT).
     return redirect(url_for("index"))
 
 
@@ -235,9 +245,10 @@ def fichier_trop_gros(erreur):
 
 @app.route("/health")
 def health():
+    # Utilisée par l'ALB (phase 5) pour vérifier que le serveur répond.
     return {"status": "ok"}
 
 
 if __name__ == "__main__":
-    
+    # 0.0.0.0 : accepte les connexions venant d'autres machines (nécessaire sur EC2).
     app.run(host="0.0.0.0", port=5000, debug=True)

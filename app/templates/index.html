@@ -18,6 +18,7 @@
         .total { font-weight: bold; }
         .compte { float: right; color: #666; font-size: 14px; margin-top: 12px; }
         .compte a { color: #1a73e8; }
+        .serveur { margin-top: 30px; color: #999; font-size: 12px; text-align: center; }
     </style>
 </head>
 <body>
@@ -62,5 +63,6 @@
         {% endfor %}
     </table>
     {% endif %}
+    <p class="serveur">Servi par : {{ serveur }}</p>
 </body>
 </html>
